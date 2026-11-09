@@ -27,6 +27,7 @@
 #include "agentos/cred_vault.h"
 #include "agentos/home_init.h"
 #include "agentos/image_input.h"
+#include "agentos/log_redact.h"
 #include "agentos/time_utils.h"
 #include "agentos/memory_curve.h"
 #include "agentos/review.h"
@@ -1336,9 +1337,12 @@ namespace agentos
     if (!strict_ability_name.empty ())
       db_.set_job_strict_ability (job_id);
 
+    // The goal is user content: info records only its size; the text
+    // itself is in the jobs table and, if needed, at trace level.
     spdlog::info ("[orchestrator] job.submit job_id={} user_id={} assets={} "
-                 "goal='{}'",
-                 job_id, user_id, job_assets.size (), goal);
+                 "goal_bytes={}",
+                 job_id, user_id, job_assets.size (), goal.size ());
+    spdlog::trace ("[orchestrator] job {} goal: {}", job_id, goal);
 
     // Reply immediately — job runs asynchronously.
     reply_ok (identity, request_id, R"({"job_id":")" + job_id + R"("})");
@@ -5103,7 +5107,7 @@ namespace agentos
           {
             spdlog::error (
               "[orchestrator] adviser produced invalid JSON for job {}: {}",
-              job_id, content);
+              job_id, log_preview (content));
             ev.kind = OrchestratorEvent::Kind::AdviserFailed;
             ev.payload_json = R"({"job_id":")" + job_id
                               + R"(","reason":"invalid response JSON"})";
@@ -5130,7 +5134,7 @@ namespace agentos
               spdlog::error (
                 "[orchestrator] adviser set needs_clarification but "
                 "omitted clarification_question for job {}: {}",
-                job_id, content);
+                job_id, log_preview (content));
               ev.kind = OrchestratorEvent::Kind::AdviserFailed;
               ev.payload_json
                 = R"({"job_id":")" + job_id
@@ -5158,7 +5162,7 @@ namespace agentos
                 spdlog::error (
                   "[orchestrator] adviser's clarification_options is "
                   "malformed for job {}: {}",
-                  job_id, content);
+                  job_id, log_preview (content));
                 ev.kind = OrchestratorEvent::Kind::AdviserFailed;
                 ev.payload_json
                   = R"({"job_id":")" + job_id
@@ -5318,7 +5322,7 @@ namespace agentos
           {
             spdlog::error (
               "[orchestrator] adviser produced invalid plan for job {}: {}",
-              job_id, content);
+              job_id, log_preview (content));
             ev.kind = OrchestratorEvent::Kind::AdviserFailed;
             ev.payload_json = R"({"job_id":")" + job_id
                               + R"(","reason":"invalid plan JSON"})";
@@ -6750,8 +6754,11 @@ namespace agentos
       }
       tw.EndObject ();
       req.task_json = tbuf.GetString ();
-      spdlog::info ("[orchestrator] step {} task_json: {}", step.step.id,
-                   req.task_json);
+      // task_json carries the goal, digested problem and step inputs.
+      spdlog::debug ("[orchestrator] step {} task_json_bytes={}",
+                    step.step.id, req.task_json.size ());
+      spdlog::trace ("[orchestrator] step {} task_json: {}", step.step.id,
+                    req.task_json);
     }
 
     // ADR-028: credential injection. CredVault runs here, in the daemon,
@@ -7158,7 +7165,7 @@ namespace agentos
         {
           spdlog::error ("[orchestrator] adviser {} produced invalid JSON "
                         "for job {} step {}: {}",
-                        adviser_id, job_id, step_id, content);
+                        adviser_id, job_id, step_id, log_preview (content));
           ev.kind = OrchestratorEvent::Kind::AdviserFailed;
           ev.payload_json = R"({"job_id":")" + job_id + R"(","step_id":")"
                             + step_id + R"(","reason":"invalid JSON output"})";

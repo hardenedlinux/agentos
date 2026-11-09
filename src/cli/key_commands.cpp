@@ -282,6 +282,43 @@ void register_key_commands (CLI::App &app)
     agentos::cli::add_completion (list);
   }
 
+  // ---- key show ----
+  // Prints one key's raw value. Local only: it reads agentos.db directly and
+  // has no JSON-RPC counterpart, so it needs shell access as the daemon's
+  // user — the same trust boundary as reading the database file itself.
+  // User-bound service keys are stored hash-only (ADR-041) and cannot be
+  // shown; issue a new one instead.
+  {
+    auto *show = key->add_subcommand (
+      "show", "Print the full value of an access key (local only)");
+
+    auto id = std::make_shared<std::string> ();
+    show->add_option ("id", *id, "Key id (from `agentos key list`)")
+      ->required ();
+
+    show->callback (
+      [id]
+      {
+        auto db = open_db ();
+        for (const auto &k : db->load_active_access_keys ())
+        {
+          if (k.id != *id)
+            continue;
+          if (k.key.empty ())
+            agentos::cli::die (
+              1, "key " + *id
+                   + " is stored hash-only (user-bound) and cannot be "
+                     "shown; revoke it and generate a new one");
+          // Bare value on stdout so it can be piped or captured.
+          std::cout << "ak_" << k.key << "\n";
+          return;
+        }
+        agentos::cli::die (1, "no active key with id " + *id);
+      });
+
+    agentos::cli::add_completion (show);
+  }
+
   // ---- key revoke ----
   {
     auto *revoke = key->add_subcommand ("revoke", "Revoke an access key");

@@ -124,6 +124,14 @@ std::optional<Config> load_config(std::string_view path, std::string& error) {
             }
         }
 
+        // [daemon] log_level — what initialise_home() writes into a fresh
+        // config.toml. [logging] level below wins if both are present.
+        if (auto* d_tbl = tbl["daemon"].as_table()) {
+            if (auto v = d_tbl->at_path("log_level").as_string()) {
+                cfg.logging.level = v->get();
+            }
+        }
+
         // [logging]
         if (auto* log_tbl = tbl["logging"].as_table()) {
             if (auto v = log_tbl->at_path("level").as_string()) {

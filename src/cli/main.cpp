@@ -26,6 +26,7 @@
  */
 
 #include <CLI/CLI.hpp>
+#include <cstdlib>
 #include <chrono>
 #include <csignal>
 #include <iostream>
@@ -160,6 +161,19 @@ int main (int argc, char **argv)
         agentos::cli::die (2, std::string ("config: ") + error);
       }
       agentos::read_env_api_key (*config);
+
+      // [logging] level from config.toml; AGENTOS_LOG_LEVEL overrides it.
+      // Was parsed but never applied — the daemon always ran at info.
+      {
+        std::string lvl = config->logging.level;
+        if (const char *env = std::getenv ("AGENTOS_LOG_LEVEL"))
+          lvl = env;
+        auto parsed = spdlog::level::from_str (lvl);
+        if (parsed == spdlog::level::off && lvl != "off")
+          spdlog::warn ("unknown log level '{}', keeping info", lvl);
+        else
+          spdlog::set_level (parsed);
+      }
 
       agentos::Central central (*config);
       g_central = &central;

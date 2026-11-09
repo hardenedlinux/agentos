@@ -1,4 +1,5 @@
 #include "agentos/code_writer.h"
+#include "agentos/log_redact.h"
 #include "agentos/error_utils.h"
 #include "agentos/llm_proxy.h"
 #include "agentos/types.h"
@@ -282,28 +283,28 @@ namespace agentos::forge
     {
       spdlog::error ("[code_writer] LLM response missing 'understanding'. "
                      "Raw response: {}",
-                     raw_content.substr (0, 500));
+                     agentos::log_preview (raw_content));
       return make_error ("LLM response missing 'understanding'");
     }
     if (!require_llm_string ("language", language))
     {
       spdlog::error ("[code_writer] LLM response missing 'language'. "
                      "Raw response: {}",
-                     raw_content.substr (0, 500));
+                     agentos::log_preview (raw_content));
       return make_error ("LLM response missing 'language'");
     }
     if (!require_llm_string ("entry_point", entry_point))
     {
       spdlog::error ("[code_writer] LLM response missing 'entry_point'. "
                      "Raw response: {}",
-                     raw_content.substr (0, 500));
+                     agentos::log_preview (raw_content));
       return make_error ("LLM response missing 'entry_point'");
     }
     if (!require_llm_string ("impl_code", impl_code))
     {
       spdlog::error ("[code_writer] LLM response missing 'impl_code'. "
                      "Raw response: {}",
-                     raw_content.substr (0, 500));
+                     agentos::log_preview (raw_content));
       return make_error ("LLM response missing 'impl_code'");
     }
     auto sigs_it = llm_doc.FindMember ("signatures");
@@ -311,7 +312,7 @@ namespace agentos::forge
     {
       spdlog::error ("[code_writer] LLM response missing 'signatures'. "
                      "Raw response: {}",
-                     raw_content.substr (0, 500));
+                     agentos::log_preview (raw_content));
       return make_error ("LLM response missing 'signatures'");
     }
 

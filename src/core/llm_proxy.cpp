@@ -467,14 +467,17 @@ namespace agentos
       = is_anthropic ? build_anthropic_body (req)
                      : build_openai_body (req, is_deepseek);
 
+    // Content-Type is NOT set here: cli.Post's content_type argument adds
+    // it, and httplib's Headers is a multimap, so setting it in both places
+    // sends the header twice. Servers merge duplicates into
+    // "application/json, application/json" and strict ones (DeepSeek)
+    // reject the request with 415.
     httplib::Headers headers;
     if (is_anthropic)
-      headers = {{"Content-Type", "application/json"},
-                 {"x-api-key", api_key},
+      headers = {{"x-api-key", api_key},
                  {"anthropic-version", "2023-06-01"}};
     else
-      headers = {{"Content-Type", "application/json"},
-                 {"Authorization", "Bearer " + api_key}};
+      headers = {{"Authorization", "Bearer " + api_key}};
 
     // CA bundle: AGENTOS_CA_CERT_PATH env var → system default
     const char *ca_env = std::getenv ("AGENTOS_CA_CERT_PATH");

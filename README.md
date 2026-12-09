@@ -10,12 +10,13 @@ sandbox. A C++23 core sits between the two and decides what is allowed to run.
 - **An agent is a folder.** Markdown for judgement, a small program for action.
 - **Sandboxed by the kernel.** Landlock, seccomp and cgroup v2, without root.
 - **Any language.** Workers are Python, Guile Scheme or a native executable. JSON in, JSON out.
-- **Bring your own model.** Anthropic, DeepSeek, or another HTTPS endpoint that speaks the OpenAI chat API.
+- **The right model for every step.** A cheap one for drafts, a strong one for review, none at all for arithmetic. Mix Anthropic, DeepSeek and any HTTPS endpoint that speaks the OpenAI chat API in one pipeline.
 
 Built by [HardenedLinux](https://github.com/hardenedlinux). We do Linux security
 for a living, and this is how we think agents should run.
 
 [Build an agent](#build-an-agent-in-five-minutes) ·
+[A model per step](#pick-a-model-for-every-step) ·
 [How it works](#how-it-works) ·
 [Security model](#security-model) ·
 [Status](#status)
@@ -187,6 +188,41 @@ folder.
 
 ---
 
+## Pick a model for every step
+
+Most frameworks have you pick one model and pay its price for everything. In
+AgentOS, each Adviser can have its own model, provider and API key. A
+translation pipeline might look like this:
+
+| Step | Runs on | Why |
+|---|---|---|
+| Split the document | Worker, no model | Parsing is not a language problem |
+| Translate | `deepseek-flash` | High volume, low price |
+| Review the translation | `claude-opus-5-5` | Judgement is worth paying for |
+| Put the file back together | Worker, no model | It has to be exact |
+
+Choosing is a `config.toml` next to the Adviser's `skill.md`:
+
+```toml
+[llm]
+model       = "claude-opus-5-5"
+base_url    = "https://api.anthropic.com"
+api_key_env = "AGENTOS_KEY_ANTHROPIC"   # the variable's name, not the key
+```
+
+Export that variable before you start the daemon. Keep the `AGENTOS_` prefix:
+the daemon removes those variables from every Worker's environment, so no Worker
+sees the key.
+
+Anything you leave out comes from the `[llm]` section in `~/.agentos/config.toml`,
+so an Adviser without this file just uses your default. The file is read on every
+call. Edit the installed copy in `~/.agentos/advisers/<id>/` and the next step
+uses the new model, with no restart and no code change.
+
+If a Worker rejects an Adviser's output, the model that wrote it also repairs it.
+
+---
+
 ## How it works
 
 ```
@@ -327,7 +363,7 @@ pipelines. Expect breaking changes.
 
 | | |
 |---|---|
-| **Works today** | Planning, Worker and Adviser steps, output repair, Suites, sandboxing, multi-user access, assets, memory |
+| **Works today** | Planning, Worker and Adviser steps, a model per Adviser, output repair, Suites, sandboxing, multi-user access, assets, memory |
 | **Experimental** | Forge |
 | **Not there yet** | Hardware TPM backends for the vault. The current backend keeps its key in a file on disk, so protect `~/.agentos` accordingly |
 | **Not planned** | Graph and loop orchestration inside a pipeline. Put complex control flow in a Worker, where you can test it |

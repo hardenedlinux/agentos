@@ -1,326 +1,365 @@
 # AgentOS
 
-- Single-binary
-  - Linux distro independent for easy deployment
-- Language-agnostic agent runtime
-  - Use whatever language you want for your plugins
-- Prompt as skills
-- Capability-based security model
-- C++17 core with (optional) Fil-C to bring memory safety easily
+**Let the LLM think. Don't let it hold the keys.**
+
+AgentOS is a self-hosted daemon for running AI agents on Linux. Models plan and
+make judgement calls. Ordinary programs do the work, each one in its own kernel
+sandbox. A C++23 core sits between the two and decides what is allowed to run.
+
+- **One binary.** No Docker, no Redis, no Postgres, no Python framework. State lives in SQLite.
+- **An agent is a folder.** Markdown for judgement, a small program for action.
+- **Sandboxed by the kernel.** Landlock, seccomp and cgroup v2, without root.
+- **Any language.** Workers are Python, Guile Scheme or a native executable. JSON in, JSON out.
+- **Bring your own model.** Anthropic, DeepSeek, or another HTTPS endpoint that speaks the OpenAI chat API.
+
+Built by [HardenedLinux](https://github.com/hardenedlinux). We do Linux security
+for a living, and this is how we think agents should run.
+
+[Build an agent](#build-an-agent-in-five-minutes) ·
+[How it works](#how-it-works) ·
+[Security model](#security-model) ·
+[Status](#status)
 
 ---
 
-## Quick Start
+## Why another agent runtime?
 
-```bash
-# 1. Clone
-git clone https://github.com/yourorg/agentos && cd agentos
+Most agent stacks are a `while` loop around a chat API, with your shell, your
+files and your tokens in the same process. That makes a great demo. It is a bad
+thing to leave running overnight.
 
-# 2. Install prerequisites (once)
-# Ubuntu/Debian:
-sudo apt install cmake ninja-build build-essential
+AgentOS splits the job in two:
 
-# macOS:
-brew install cmake ninja
-
-# 3. Build
-./scripts/build.sh
-
-# 4. Run
-./build/agentos
-
-# 5. Verify static linkage
-./scripts/verify_static.sh
-```
-
-The first build downloads and compiles all dependencies (~2–5 min).
-Subsequent builds are incremental and fast.
-
-**Deploy anywhere.** After building, copy the single binary to any Linux machine
-(x86_64 or aarch64) and run it — no package manager, no runtime, no container required.
-
----
-
-## What is AgentOS?
-
-AgentOS is a minimal agent runtime that ships as a single compiled binary.
-It orchestrates **plugins** — separate processes that can be written in
-any programming language — via a Unix domain socket using JSON-RPC 2.0.
-
-The core is written in **C++23** and compiled with modern toolchains.
-All dependencies are fetched and built automatically by CMake.
-
-**Deploy anywhere.** The binary is statically linked against libstdc++ and libgcc,
-and the fully static musl build has zero dynamic dependencies.
-Copy the single file to any Linux machine (x86_64, aarch64) and run it —
-no package manager, no runtime, no container required.
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                   AgentOS Core Binary                   │
-│  Plugin Host · Dispatcher · Capability Reg · Task DAG  │
-└──────────────────────┬──────────────────────────────────┘
-                       │  Unix socket + JSON-RPC 2.0
-        ┌──────────────┼──────────────┐
-        │              │              │
-  ┌─────▼─────┐  ┌─────▼─────┐  ┌───▼───────┐
-  │ Plugin    │  │ Plugin    │  │ Plugin    │
-  │ (Python)  │  │ (Go)      │  │ (Rust)    │
-  └───────────┘  └───────────┘  └───────────┘
-```
-
----
-
-## Project Structure
-
-```
-agentos/
-├── CMakeLists.txt          # Root build file
-├── cmake/
-│   └── deps.cmake          # FetchContent dependency declarations
-├── src/
-│   ├── cli/
-│   │   └── main.cpp            # Entry point + dependency smoke tests
-│   ├── core/
-│   │   ├── capability/         # Capability validation (ADR-006)
-│   │   ├── config/             # Manifest + env + CLI config loading
-│   │   ├── database/           # SQLite persistence layer
-│   │   ├── dispatcher/         # JSON-RPC socket server and router
-│   │   ├── forge/              # Worker generation state machine
-│   │   ├── obs_bus/            # Logs, metrics, traces aggregation
-│   │   ├── orchestrator/       # Job lifecycle management
-│   │   ├── registry/           # Plugin capability registry
-│   │   ├── sandbox/            # Tier-1 sandbox (cgroup, seccomp, Landlock)
-│   │   └── verifier/           # Plan verification
-│   └── include/agentos/        # Public headers
-├── tests/                      # Google Test unit tests
-├── plugins/
-│   └── hello-plugin/
-│       ├── plugin.md           # Plugin manifest (Markdown + YAML frontmatter)
-│       └── hello_plugin.py     # Example plugin implementation (Python)
-├── agents/
-│   └── hello-agent.md          # Example agent definition
-└── scripts/
-    ├── build.sh                # Main build script
-    └── verify_static.sh        # Static linkage verification
-```
-
----
-
-## Build Options
-
-| Flag | Default | Description |
+| | **Adviser** | **Worker** |
 |---|---|---|
-| `--debug` | off | Debug build with ASan/UBSan |
-| `--musl` | off | Fully static via musl-gcc |
-| `--no-tests` | off | Skip unit tests |
-| `--clean` | off | Clean build directory first |
+| What it is | A prompt: `skill.md` plus a manifest | A program: `worker.py`, `worker.scm` or a binary |
+| Good at | Planning, language, judgement | Arithmetic, parsing, I/O, API calls |
+| Can touch your system | No. It only returns text | Only what its sandbox grants |
+| When it is wrong | The core rejects the plan, or asks for a repair | The step fails, with a log |
+
+Plans are **linear**: a list of steps, with no graphs and no hidden loops. You
+can read a plan, replay it in your head, and see exactly which step broke.
+
+---
+
+## Build an agent in five minutes
+
+Language models are good at reading "dinner was 184.50, four of us, 18% tip".
+They are less good at making the cents add up. So the model reads, and code
+does the maths.
+
+### 1. Build AgentOS
+
+You need Linux 6.7 or newer (for Landlock network rules) on x86_64 or aarch64.
+On Ubuntu 24.04:
 
 ```bash
-./scripts/build.sh --debug      # Debug + sanitisers
-./scripts/build.sh --musl       # Fully static (requires musl-tools)
-./scripts/build.sh --clean      # Clean rebuild
+sudo apt install git cmake ninja-build build-essential gcc-14 g++-14 perl \
+                 autoconf automake libtool pkg-config gperf python3
+
+git clone https://github.com/hardenedlinux/agentos && cd agentos
+CC=gcc-14 CXX=g++-14 ./scripts/build.sh
 ```
 
-### CMake directly
+The first build downloads and compiles every dependency, so give it a few
+minutes. The result is `./build/agentos`.
+
+### 2. Start the daemon
 
 ```bash
-cmake -S . -B build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DAGENTOS_STATIC=ON \
-  -DAGENTOS_STRIP=ON
-cmake --build build --parallel
+mkdir -p ~/.agentos
+cat > ~/.agentos/config.toml <<'TOML'
+[llm]
+base_url = "https://api.deepseek.com"   # scheme + host only
+model    = "deepseek-flash"
+TOML
+
+./build/agentos key generate --role admin   # the local CLI picks this up by itself
+export AGENTOS_LLM_API_KEY=...              # your provider's key
+./build/agentos run
+```
+
+### 3. Write the agent
+
+In another terminal, in the same directory, create this folder:
+
+```
+split-bill/
+├── suite.toml
+├── advisers/split-bill/
+│   ├── manifest.toml
+│   └── skill.md
+└── workers/split-bill-calc/
+    ├── manifest.json
+    └── worker.py
+```
+
+`split-bill/suite.toml` names the package:
+
+```toml
+[meta]
+id      = "split-bill"
+version = "1.0.0"
+```
+
+`split-bill/advisers/split-bill/manifest.toml` describes the Adviser:
+
+```toml
+[meta]
+id          = "split-bill"
+version     = "1.0.0"
+description = "Splits a shared bill described in plain language"
+domains     = ["bill", "split", "tip"]
+
+[capabilities]
+allowed_advisers = []
+```
+
+`split-bill/advisers/split-bill/skill.md` is the prompt:
+
+```markdown
+# Split Bill
+
+Read the bill in the goal and produce a plan with exactly one step:
+a worker step that calls `bill.split`, with needs_forge set to false.
+
+Extract `total`, `people` and `tip_percent` from the text.
+If no tip is mentioned, use 0. Never calculate anything yourself.
+```
+
+`split-bill/workers/split-bill-calc/manifest.json` declares what the Worker does
+and what it needs. This one needs nothing:
+
+```json
+{
+  "id": "split-bill-calc",
+  "version": "1.0.0",
+  "capabilities": [
+    {
+      "method": "bill.split",
+      "description": "Split a bill so that the shares add up to the cent",
+      "input_schema": {
+        "total":       {"type": "number",  "required": true, "description": "Bill before tip"},
+        "people":      {"type": "integer", "required": true, "description": "Number of people"},
+        "tip_percent": {"type": "number",  "required": true, "description": "Tip in percent, 0 if none"}
+      }
+    }
+  ],
+  "requires": {"network": false, "fs_read": [], "fs_write": []}
+}
+```
+
+`split-bill/workers/split-bill-calc/worker.py` does the work. It reads JSON from
+stdin and writes `result.json`. There is no SDK to import:
+
+```python
+import json, os, sys
+from decimal import Decimal, ROUND_HALF_UP
+
+task = json.load(sys.stdin)
+total = Decimal(str(task["total"]))
+tip = Decimal(str(task["tip_percent"]))
+people = int(task["people"])
+
+cents = int((total * (100 + tip)).quantize(Decimal(1), ROUND_HALF_UP))
+base, extra = divmod(cents, people)
+shares = [(base + (i < extra)) / 100 for i in range(people)]
+
+with open(os.path.join(os.environ["AGENTOS_RUN_DIR"], "result.json"), "w") as f:
+    json.dump({"status": "ok", "result": {"total": cents / 100, "shares": shares}}, f)
+```
+
+### 4. Run it
+
+```bash
+./build/agentos suite install --path ./split-bill
+./build/agentos job submit --strict-ability split-bill \
+    --goal "Dinner was 184.50, four of us, 18% tip"
+./build/agentos job status <job_id>
+```
+
+For that bill the Worker returns a total of 217.71, split as 54.43, 54.43, 54.43
+and 54.42. `--strict-ability` means "run exactly this agent or fail", so nothing
+gets improvised.
+
+That's the whole model. To build a bigger agent, add Workers and Advisers to the
+folder.
+
+---
+
+## How it works
+
+```
+  CLI / your app
+        │  JSON-RPC 2.0 over a local ZeroMQ socket, with access keys
+        ▼
+┌───────────────────────── agentos (one process) ─────────────────────────┐
+│  Gateway ──▶ Master ──▶ Orchestrator ──▶ Dispatcher                     │
+│              picks an    checks the plan,  forks each Worker            │
+│              Adviser     runs each step    into its sandbox             │
+│                                                                         │
+│  SQLite: jobs, steps, users, keys, assets, memory, credentials          │
+└──────────┬───────────────────────────────────────────┬──────────────────┘
+           │ HTTPS                                     │ stdin / result.json
+           ▼                                           ▼
+      LLM provider                          Worker (Landlock + seccomp)
+       (Advisers)                           Python · Guile · native binary
+```
+
+1. You submit a **goal**. Name an agent, or let Master pick one by domain.
+2. The Adviser returns a **plan** as JSON.
+3. The core **validates** the plan. A bad one is rejected before any step runs.
+4. Steps run in order. A step can be a Worker, or another Adviser when the work
+   needs judgement. Later steps can use earlier results.
+5. If a Worker rejects something an Adviser wrote, the model gets the error and
+   **repairs that output**, up to three times, without rerunning the whole job.
+
+Steps are stored in SQLite, and the daemon picks unfinished jobs back up when it
+restarts.
+
+### Also in the box
+
+- **Suites.** Package Advisers and Workers together. Installation is all or nothing: a failure restores the previous version.
+- **Multi-user.** Every job, asset and credential has an owner. Access keys come in `admin`, `operator`, `readonly` and `service` roles.
+- **Assets.** Attach files to a job. Storage is content-addressed, so identical files are stored once.
+- **Images.** Hand an attached image to an Adviser step, if your model can read it.
+- **Memory.** Facts about a user, and long-lived notes about a subject such as a book or a product.
+- **Token accounting.** `job status` shows time and tokens for each step.
+
+---
+
+## Security model
+
+Assume the model will be wrong, or will be talked into something by a web page.
+The question is what happens next.
+
+Every Worker the daemon dispatches for a job step goes through this before it
+executes:
+
+| Layer | What it does |
+|---|---|
+| **Landlock: files** | Reads are limited to system programs and libraries, AgentOS's own Worker and skill files, the job's workspace, and declared paths. Writes are limited to the job's workspace and declared paths. Your home directory is not on the list. |
+| **Landlock: network** | All TCP connect and bind is denied by default. A networked Worker gets only the ports it lists. |
+| **seccomp** | A syscall allowlist. Anything else kills the process. |
+| **Capabilities** | All dropped, with `no_new_privs` set. |
+| **cgroup v2** | Memory, process and CPU limits. Leftover child processes are killed with the Worker. |
+| **File descriptors** | Everything the daemon had open is closed, except the Worker's own channels. |
+
+If Landlock or seccomp cannot be applied, the Worker does not start.
+
+**Network access takes two keys.** The Worker's manifest has to ask for it, and
+an operator has to approve it on the machine:
+
+```bash
+./build/agentos suite approve my-suite network
+```
+
+There is no RPC for that approval, so a compromised client cannot grant it. GPU
+access works the same way.
+
+**Credentials stay out of prompts.** Third-party tokens are encrypted in a vault
+and handed to a Worker on a private file descriptor, never through the model,
+the command line or an environment variable.
+
+**Identity is not up for discussion.** The user a Worker acts for comes from the
+job record. If a model invents a `user_id` in its plan, the core drops it.
+
+cgroup limits need a delegated cgroup. `scripts/agentos.service` sets that up for
+systemd. To get the same thing from a shell:
+
+```bash
+systemd-run --user --scope -p Delegate=yes ./build/agentos run
 ```
 
 ---
 
-## Binary Linkage — Linux Distribution Independent
+## Forge: agents that write their own tools (experimental)
 
-AgentOS is designed to be **distribution independent**.
-You build once and deploy the same binary on any modern Linux system.
+When a plan needs a capability nobody has written, Forge can create it. One
+Adviser writes the Worker, another reviews it and can test it, and a fixed policy
+in C++ has the last word: generated Workers may not declare network or exec
+access, whatever the reviewer says. If it still fails after three attempts, it
+goes to a human with `agentos review list`.
 
-### Standard build (recommended)
-
-`libstdc++` and `libgcc` are statically linked. Only glibc remains dynamic.
-Runs on any Linux with glibc ≥ 2.17 (CentOS 7, Ubuntu 14.04+, and newer).
-
-```
-$ ldd ./build/src/cli/agentos
-    linux-vdso.so.1 (0x000075e686d66000)
-    libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x000075e686000000)
-    /lib64/ld-linux-x86-64.so.2 (0x000075e686d68000)
-```
-
-### Fully static build (musl)
-
-Zero dynamic dependencies. Runs on literally any Linux distribution.
+Forge is off until you give it a model of its own:
 
 ```bash
-sudo apt install musl-tools
-./scripts/build.sh --musl
-
-$ ldd ./build/src/cli/agentos
-    not a dynamic executable   ✓
+export AGENTOS_ADVISER_API_KEY=...
+export AGENTOS_ADVISER_BASE_URL=https://api.deepseek.com
+export AGENTOS_ADVISER_MODEL=deepseek-flash
 ```
 
-### Verify
-
-```bash
-./scripts/verify_static.sh
-```
+**Use it on a development machine for now.** Trial runs during review do not yet
+go through the full Worker sandbox described above.
 
 ---
 
-## Plugin Contract
+## Talk to it from your own app
 
-A plugin is any executable that:
-
-1. **Connects** to the Unix socket at `$AGENTOS_SOCKET`
-2. **Sends** a `plugin.register` JSON-RPC notification on startup
-3. **Handles** `task.invoke` requests with a `result` or `error`
-4. **Handles** `plugin.shutdown` gracefully
-
-### Message framing
-
-All messages are length-prefixed:
-
-```
-[ 4 bytes: uint32 LE payload length ][ payload bytes: UTF-8 JSON ]
-```
-
-### Example: plugin.register
+The CLI is a thin client. Anything that can open a ZeroMQ `DEALER` socket can do
+the same over `~/.agentos/run/agentos.sock`:
 
 ```json
 {
   "jsonrpc": "2.0",
-  "method":  "plugin.register",
+  "id": "1",
+  "key": "ak_...",
+  "method": "job.submit",
   "params": {
-    "name":         "hello-plugin",
-    "version":      "0.1.0",
-    "capabilities": ["hello.greet", "hello.farewell"]
+    "type": "oneshot",
+    "user_id": "0",
+    "strict_ability_name": "split-bill",
+    "goal": "Lunch was 62.40 for three, no tip"
   }
 }
 ```
 
-### Example: task.invoke
+For day-to-day use, start with `agentos --help`. The main command groups are
+`job`, `suite`, `worker`, `adviser`, `asset`, `user`, `key`, `review` and `forge`.
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id":      "abc-123",
-  "method":  "task.invoke",
-  "params": {
-    "capability": "hello.greet",
-    "input": { "name": "Alice" }
-  }
-}
+---
+
+## Status
+
+AgentOS is **0.0.1**: early, moving quickly, and already running real multi-step
+pipelines. Expect breaking changes.
+
+| | |
+|---|---|
+| **Works today** | Planning, Worker and Adviser steps, output repair, Suites, sandboxing, multi-user access, assets, memory |
+| **Experimental** | Forge |
+| **Not there yet** | Hardware TPM backends for the vault. The current backend keeps its key in a file on disk, so protect `~/.agentos` accordingly |
+| **Not planned** | Graph and loop orchestration inside a pipeline. Put complex control flow in a Worker, where you can test it |
+
+---
+
+## Development
+
+```bash
+./scripts/build.sh --debug    # debug build
+./scripts/build.sh --asan     # AddressSanitizer build, in build-asan/
+./scripts/build.sh --clean    # rebuild AgentOS, keep compiled dependencies
+./scripts/test.sh             # build and run the unit tests
+./scripts/verify_static.sh ./build/agentos
 ```
 
-### Example: response
+| Path | Contents |
+|---|---|
+| `src/core/` | Daemon: gateway, master, orchestrator, dispatcher, sandbox, forge, vault |
+| `src/cli/` | Command-line client and entry point |
+| `src/include/agentos/` | Headers |
+| `advisers/` | Example Adviser package |
+| `tests/` | GoogleTest suite |
+| `deps/` | Pinned third-party dependencies, built from source |
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id":      "abc-123",
-  "result":  { "message": "Hello, Alice!" }
-}
-```
+`libstdc++`, OpenSSL, ZeroMQ, SQLite, libseccomp and the rest are linked
+statically. Only glibc stays dynamic, so build on the oldest distribution you
+plan to deploy to.
 
-See `plugins/hello-plugin/hello_plugin.py` for a complete working example.
-
----
-
-## Plugin Manifest Format
-
-Plugin manifests are Markdown files with YAML frontmatter.
-The frontmatter is the machine-readable contract. The body is documentation.
-
-```markdown
----
-name: my-plugin
-version: 1.0.0
-executable: ./my_plugin
-capabilities:
-  - my.capability
-resources:
-  max_memory_mb: 128
-  timeout_ms: 10000
----
-
-# my-plugin
-
-Human-readable documentation goes here.
-```
-
----
-
-## Agent Definition Format
-
-Agents are also Markdown files with YAML frontmatter.
-
-```markdown
----
-name: my-agent
-steps:
-  - id: step1
-    capability: my.capability
-    input:
-      key: "{{variable}}"
-  - id: step2
-    capability: another.capability
-    depends_on: [step1]
-    input:
-      data: "{{step1.output}}"
----
-
-# my-agent
-
-Documentation for the agent.
-```
-
----
-
-## Dependencies
-
-All dependencies are fetched automatically by CMake at configure time.
-
-| Library | Version | Role | License |
-|---|---|---|---|
-| [libuv](https://libuv.org) | 1.48.0 | Async I/O, process management | MIT |
-| [RapidJSON](https://rapidjson.org) | 1.1.0 | JSON-RPC serialisation (header-only) | MIT |
-| [yaml-cpp](https://github.com/jbeder/yaml-cpp) | 0.8.0 | Manifest YAML parsing | MIT |
-| [spdlog](https://github.com/gabime/spdlog) | 1.13.0 | Structured logging | MIT |
-| [GoogleTest](https://github.com/google/googletest) | 1.14.0 | Unit testing (test builds only) | BSD-3 |
-| [cpp-httplib](https://github.com/yhirose/cpp-httplib) | 0.18.0 | HTTP client (header-only) | MIT |
-| [ZeroMQ](https://zeromq.org) | 4.3.5 | Async messaging | MPL-2.0 |
-| [cppzmq](https://github.com/zeromq/cppzmq) | 4.10.0 | C++ bindings for ZeroMQ (header-only) | MIT |
-| [SQLite3](https://sqlite.org) | 3.46.0 | Embedded database (amalgamation) | Public Domain |
-| [toml++](https://github.com/marzer/tomlplusplus) | 3.4.0 | TOML parsing (header-only) | MIT |
-| [libseccomp](https://github.com/seccomp/libseccomp) | 2.5.5 | Seccomp BPF sandbox | LGPL-2.1 |
-| [libcap](https://git.kernel.org/pub/scm/libs/libcap/libcap.git) | 2.69 | Capability dropping | BSD-3 |
-| [OpenSSL](https://www.openssl.org) | system | HTTPS support | Apache-2.0 |
-
----
-
-## Roadmap
-
-| Phase | Status | Description |
-|---|---|---|
-| 0 — Foundation | ✅ Complete | Core binary, socket server, plugin spawn, dispatcher, capability validation, sandbox, database, forge state machine, orchestrator, verifier |
-| 1 — Agents | 🔨 In progress | Agent DAG, task engine, variable interpolation |
-| 2 — SDKs | ⏳ Planned | Python, Go, TypeScript SDK wrappers + first-party plugins |
-| 3 — Observability | ⏳ Planned | Structured logs, Prometheus, OpenTelemetry traces |
-| 4 — Security | ⏳ Planned | cgroup limits, capability whitelisting, fuzz testing |
-| 5 — Windows | ⏳ Planned | Named pipe transport, Windows CI |
-
----
+Bug reports and strange ideas are both welcome in
+[Issues](https://github.com/hardenedlinux/agentos/issues). If you build an agent
+with it, we'd like to see it.
 
 ## License
 
-TBD
-
----
-
-## License
-
-TBD
+GPL-3.0-or-later. Copyright (C) 2026 HardenedLinux community.

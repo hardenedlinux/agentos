@@ -274,6 +274,10 @@ namespace agentos
       close (pipe_fds[0]);
       close (pipe_fds[1]);
 
+      // The daemon's own configuration and API keys stay in the daemon.
+      // Must precede every setenv() below.
+      scrub_worker_env (req.forge_generated);
+
       // ADR-042: the job channel is fd 3. dup2 clears FD_CLOEXEC on the
       // target; if the socket already is fd 3, clear it explicitly.
       if (channel_child_fd == kChannelFd)
@@ -306,7 +310,6 @@ namespace agentos
       // Tell the worker where to write result.json (ADR-016 Result File
       // Wire Format). setenv() only touches this process's own environ
       // array — no filesystem access, safe before the sandbox is applied.
-      setenv ("AGENTOS_HOME", agentos_home ().c_str (), 1);
       setenv ("AGENTOS_RUN_DIR", run_path.c_str (), 1);
       setenv ("AGENTOS_JOB_DIR", job_path.c_str (), 1);
 

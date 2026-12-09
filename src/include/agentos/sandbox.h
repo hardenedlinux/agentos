@@ -45,6 +45,17 @@ bool apply_worker_filesystem(const std::string& worker_id,
                              const std::string& run_id,
                              bool privileged);
 
+// Keep the daemon's secrets out of a Worker's environment (ADR-013 secrets
+// policy). Called in the forked child before the Worker's own AGENTOS_*
+// variables are set. AGENTOS_HOME is kept (resolved to agentos_home()).
+//
+//   generated == false: drop every other AGENTOS_* variable, which covers
+//     AGENTOS_ADVISER_API_KEY. The rest of the environment is inherited,
+//     because operators configure installed Workers' tools through it.
+//   generated == true (Forge code, never reviewed by a human): start from
+//     an empty environment with only PATH and the locale.
+void scrub_worker_env(bool generated);
+
 // Detect whether the calling process holds CAP_SYS_ADMIN in its effective
 // capability set. Used by apply_worker_sandbox to select between the
 // privileged (native overlayfs) and --unsafe (directory-level via Landlock)

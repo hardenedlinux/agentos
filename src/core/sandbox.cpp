@@ -69,6 +69,37 @@ namespace agentos
     return value == CAP_SET;
   }
 
+  void scrub_worker_env (bool generated)
+  {
+    const std::string home = agentos_home ().string ();
+
+    if (generated)
+    {
+      std::vector<std::pair<std::string, std::string>> keep;
+      for (const char *name : {"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ"})
+        if (const char *v = std::getenv (name))
+          keep.emplace_back (name, v);
+      clearenv ();
+      for (const auto &[name, value] : keep)
+        setenv (name.c_str (), value.c_str (), 1);
+    }
+    else
+    {
+      // Collect first: unsetenv() rearranges environ.
+      std::vector<std::string> drop;
+      for (char **e = environ; e && *e; ++e)
+      {
+        const std::string_view entry (*e);
+        if (entry.starts_with ("AGENTOS_"))
+          drop.emplace_back (entry.substr (0, entry.find ('=')));
+      }
+      for (const auto &name : drop)
+        unsetenv (name.c_str ());
+    }
+
+    setenv ("AGENTOS_HOME", home.c_str (), 1);
+  }
+
   // Helper: apply seccomp whitelist
   static bool apply_seccomp ()
   {

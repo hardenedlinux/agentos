@@ -173,3 +173,34 @@ TEST_F (SandboxProcTest, WorkerCanSleepAndResumeAfterSignal)
     << (WIFSIGNALED (st) ? "killed by signal " + std::to_string (WTERMSIG (st))
                          : "exit " + std::to_string (WEXITSTATUS (st)));
 }
+
+// ADR-013: the daemon's API keys must not reach a Worker. Installed Workers
+// keep the operator's other variables; generated ones start almost empty.
+TEST_F (SandboxProcTest, WorkerEnvironmentHasNoDaemonSecrets)
+{
+  for (const bool generated : {false, true})
+  {
+    pid_t pid = ::fork ();
+    if (pid == 0)
+    {
+      ::setenv ("AGENTOS_ADVISER_API_KEY", "secret", 1);
+      ::setenv ("AGENTOS_LLM_API_KEY", "secret", 1);
+      ::setenv ("SOME_TOOL_OPTION", "1", 1);
+      agentos::scrub_worker_env (generated);
+
+      int bits = 0;
+      if (::getenv ("AGENTOS_ADVISER_API_KEY")
+          || ::getenv ("AGENTOS_LLM_API_KEY"))
+        bits |= 1;
+      const char *home = ::getenv ("AGENTOS_HOME");
+      if (!home || home_ != home)
+        bits |= 2;
+      if ((::getenv ("SOME_TOOL_OPTION") != nullptr) == generated)
+        bits |= 4;
+      if (!::getenv ("PATH"))
+        bits |= 8;
+      ::_exit (bits);
+    }
+    EXPECT_EQ (wait_exit (pid), 0) << "generated=" << generated;
+  }
+}

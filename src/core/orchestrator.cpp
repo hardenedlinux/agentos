@@ -2168,6 +2168,26 @@ namespace agentos
       return value;
     }
 
+    // ADR-018 "LLM Resolution Order": model, endpoint and key for one
+    // Adviser. Read at every invocation, like skill.md, so an edited
+    // config.toml applies to the next call. Its max_tokens and timeout_s are
+    // not used: see adviser_max_tokens() and ADR-017 "Timeout".
+    Config::Llm adviser_llm (const std::string &adviser_id,
+                             const Config &config)
+    {
+      std::string error;
+      auto resolved = resolve_adviser_llm (
+        agentos_home () / "advisers" / adviser_id, config, error);
+      if (!resolved)
+        return config.llm;
+      if (resolved->llm.model != config.llm.model
+          || resolved->llm.base_url != config.llm.base_url)
+        spdlog::info ("[orchestrator] adviser {} uses model {} at {}",
+                      adviser_id, resolved->llm.model,
+                      resolved->llm.base_url);
+      return resolved->llm;
+    }
+
     // Output budget for Adviser completions (Plan authoring and
     // Adviser-target steps). Previously a hard-coded 4096, which long
     // structured outputs (multi-shot storyboards, CJK-heavy copy) exceed;
@@ -5004,7 +5024,8 @@ namespace agentos
           }
 
           // LlmProxy has no complete(); LlmClient wraps it (ADR-017).
-          LlmClient client (llm_, config_.llm);
+          const Config::Llm llm_cfg = adviser_llm (adviser_id, config_);
+          LlmClient client (llm_, llm_cfg);
 
           LlmRequest req;
           req.system_prompt = std::move (system_prompt);
@@ -7077,15 +7098,14 @@ namespace agentos
     }
 
     const std::string job_user_id = job.user_id;
-    const std::string vision_model = config_.llm.vision_model;
-
     std::thread (
       [this, job_id, step_id, adviser_id, job_user_id = std::move (job_user_id),
        system_prompt = std::move (system_prompt),
        user_prompt = std::move (user_prompt),
-       image_path = std::move (image_path), vision_model] () mutable
+       image_path = std::move (image_path)] () mutable
       {
-        LlmClient client (llm_, config_.llm);
+        const Config::Llm llm_cfg = adviser_llm (adviser_id, config_);
+        LlmClient client (llm_, llm_cfg);
         LlmRequest req;
         req.system_prompt = std::move (system_prompt);
         req.user_prompt = std::move (user_prompt);
@@ -7123,8 +7143,8 @@ namespace agentos
             return;
           }
           req.image = std::move (img.value);
-          if (!vision_model.empty ())
-            req.model = vision_model;
+          if (!llm_cfg.vision_model.empty ())
+            req.model = llm_cfg.vision_model;
         }
 
         auto result = client.complete (req);
@@ -7420,7 +7440,11 @@ namespace agentos
        user_id = job.user_id, user_prompt = std::move (user_prompt),
        sources = std::move (sources)] () mutable
       {
-        LlmClient client (llm_, config_.llm);
+        // The model that wrote the output also repairs it. With several
+        // sources, that is the latest one in the plan.
+        const Config::Llm llm_cfg
+          = adviser_llm (sources.back ().adviser_id, config_);
+        LlmClient client (llm_, llm_cfg);
         LlmRequest req;
         req.system_prompt = repair_system_prompt ();
         req.user_prompt = std::move (user_prompt);

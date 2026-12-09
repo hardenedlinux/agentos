@@ -262,6 +262,22 @@ base_url = "https://custom.api"
     EXPECT_EQ(res.llm.timeout_s,  global_.llm.timeout_s);
 }
 
+// vision_model replaces the global model for image requests; it must not
+// replace a model or provider the Adviser chose for itself.
+TEST_F(ResolveAdviserLLMTest, VisionModelOnlyAccompaniesGlobalModel) {
+    global_.llm.vision_model = "global-vision";
+    EXPECT_EQ(resolve().llm.vision_model, "global-vision");
+
+    write_file("config.toml", "[llm]\nmodel = \"\"\nbase_url = \"\"\n");
+    EXPECT_EQ(resolve().llm.vision_model, "global-vision");
+
+    write_file("config.toml", "[llm]\nmodel = \"own-model\"\n");
+    EXPECT_EQ(resolve().llm.vision_model, "");
+
+    write_file("config.toml", "[llm]\nbase_url = \"https://own.api\"\n");
+    EXPECT_EQ(resolve().llm.vision_model, "");
+}
+
 TEST_F(ResolveAdviserLLMTest, OverrideTimeout) {
     write_file("config.toml", R"(
 [llm]

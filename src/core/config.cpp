@@ -4,6 +4,7 @@
 #include <rapidjson/document.h>
 #include <rapidjson/writer.h>
 #include <rapidjson/stringbuffer.h>
+#include <spdlog/spdlog.h>
 #include <toml.hpp>
 #include <fstream>
 #include <sstream>
@@ -241,11 +242,15 @@ std::optional<ResolvedAdviserConfig> resolve_adviser_llm(
                     if (auto v = llm->at_path("model").as_string()) {
                         if (!v->get().empty()) {
                             resolved.model = v->get();
+                            // The global vision_model stands in for the
+                            // global model, not for one chosen here.
+                            resolved.vision_model.clear();
                         }
                     }
                     if (auto v = llm->at_path("base_url").as_string()) {
                         if (!v->get().empty()) {
                             resolved.base_url = v->get();
+                            resolved.vision_model.clear();
                         }
                     }
                     if (auto v = llm->at_path("max_tokens").as_integer()) {
@@ -259,8 +264,10 @@ std::optional<ResolvedAdviserConfig> resolve_adviser_llm(
                     }
                 }
             }
-        } catch (const toml::parse_error&) {
+        } catch (const toml::parse_error& e) {
             // Parsing error – fall through to global defaults.
+            spdlog::warn("[config] {} is not valid TOML ({}); using the global "
+                         "[llm] settings", cfg_path.string(), e.description());
         }
     }
 
@@ -272,6 +279,10 @@ std::optional<ResolvedAdviserConfig> resolve_adviser_llm(
         const char* env = std::getenv(api_key_env_override.c_str());
         if (env && env[0] != '\0') {
             api_key = env;
+        } else {
+            spdlog::warn("[config] {}: api_key_env '{}' is not set in the "
+                         "daemon's environment; using the global API key",
+                         cfg_path.string(), api_key_env_override);
         }
     }
 

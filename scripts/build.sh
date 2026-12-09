@@ -231,7 +231,9 @@ if [ -f "$BINARY" ]; then
   if ! $USE_ASAN; then
     echo ""
     echo "→ Running binary:"
-    "$BINARY"
+    # A subcommand is required, so a bare invocation exits non-zero and
+    # `set -e` would report a successful build as failed. --help exits 0.
+    "$BINARY" --help
   fi
 else
     echo " (binary not found – skipping size/ldd/run)"

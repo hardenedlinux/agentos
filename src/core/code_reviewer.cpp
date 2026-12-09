@@ -1,11 +1,12 @@
 #include "agentos/code_reviewer.h"
-#include "agentos/capability.h"
 #include "agentos/error_utils.h"
 #include "agentos/home_init.h"
 #include "agentos/llm_client.h"
 #include "agentos/llm_proxy.h"
+#include "agentos/sandbox.h"
 #include "agentos/types.h"
 #include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -15,8 +16,11 @@
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
+#include <sched.h>
 #include <sstream>
 #include <string>
+#include <sys/capability.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -26,6 +30,9 @@ namespace agentos::forge
 
   namespace
   {
+
+    // Worker id the sandbox sees for review runs. Not a registered agent.
+    constexpr const char *kReviewWorkerId = "forge-review";
 
     // ---------------------------------------------------------------------------
     // Helper: read entire file into string
@@ -132,20 +139,27 @@ namespace agentos::forge
     }
 
     // ---------------------------------------------------------------------------
-    // Helper: fork/exec worker inside a basic sandbox, return exit code.
+    // Helper: run generated code in the Worker sandbox (ADR-019: "Execute
+    // tests inside a Tier-1 sandbox"), return its exit code. `trial_dir` is
+    // the only place the code can write. If the sandbox cannot be applied the
+    // code does not run. cgroup limits are not applied here: the delegated
+    // hierarchy belongs to the Dispatcher.
     // Negative return values are internal errors:
     //   -1  fork failed
     //   -2  waitpid error
     //   -3  timeout
     //   -4  child killed by signal
+    //   -5  sandbox or exec setup failed
     // ---------------------------------------------------------------------------
+    constexpr int kSetupFailed = 125;
+
     int run_sandbox (const std::string &worker_binary,
                      const std::string &code_path,
                      const std::string &mock_input_path,
-                     const std::string &scratch_dir, int timeout_seconds,
-                     std::string &output_content)
+                     const std::string &trial_dir, const std::string &run_id,
+                     int timeout_seconds, std::string &output_content)
     {
-      const std::string output_path = scratch_dir + "/sandbox_output.json";
+      const std::string output_path = trial_dir + "/sandbox_output.json";
 
       pid_t pid = fork ();
       if (pid == -1)
@@ -153,38 +167,66 @@ namespace agentos::forge
 
       if (pid == 0)
       {
-        /* Best-effort namespace isolation; degrade gracefully in test
-           environments where CAP_SYS_ADMIN is unavailable. Production
-           deployments will have the necessary privileges via the systemd
-           user service.
-        */
-        if (namespace_isolation_available ())
-          unshare (CLONE_NEWNS | CLONE_NEWNET);
+        // Own process group, so the parent can kill what the code leaves
+        // running.
+        setpgid (0, 0);
 
         // Redirect stdin ← mock input
         int in_fd = open (mock_input_path.c_str (), O_RDONLY);
         if (in_fd == -1)
-          _exit (127);
+          _exit (kSetupFailed);
         dup2 (in_fd, STDIN_FILENO);
-        close (in_fd);
 
         // Redirect stdout/stderr → output file
         int out_fd
           = open (output_path.c_str (), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (out_fd == -1)
-          _exit (127);
+          _exit (kSetupFailed);
         dup2 (out_fd, STDOUT_FILENO);
         dup2 (out_fd, STDERR_FILENO);
-        close (out_fd);
 
-        // Set AGENTOS_RUN_DIR so the worker knows where to write result.json
-        setenv ("AGENTOS_RUN_DIR", scratch_dir.c_str (), 1);
+        // stdout is now the code's output, which the Reviewer reads: only
+        // sandbox errors may appear in it.
+        spdlog::default_logger_raw ()->set_level (spdlog::level::err);
+
+        // Nothing else the daemon has open may reach generated code.
+        syscall (SYS_close_range, STDERR_FILENO + 1, ~0U, 0);
+
+        scrub_worker_env (/*generated=*/true);
+        setenv ("AGENTOS_RUN_DIR", trial_dir.c_str (), 1);
+        setenv ("AGENTOS_JOB_DIR", trial_dir.c_str (), 1);
+
+        // With CAP_SYS_ADMIN, take away the network stack, then give the
+        // capability up: the overlay root it would select keeps the
+        // result file out of the reviewer's sight, and Landlock already
+        // confines the code to trial_dir.
+        if (has_cap_sys_admin ())
+        {
+          if (unshare (CLONE_NEWNET) != 0)
+            _exit (kSetupFailed);
+          cap_t caps = cap_get_proc ();
+          const cap_value_t v = CAP_SYS_ADMIN;
+          if (!caps
+              || cap_set_flag (caps, CAP_EFFECTIVE, 1, &v, CAP_CLEAR) != 0
+              || cap_set_proc (caps) != 0)
+            _exit (kSetupFailed);
+          cap_free (caps);
+        }
+
+        if (!apply_worker_sandbox (trial_dir, trial_dir, kReviewWorkerId,
+                                   /*fs_read=*/{}, /*fs_write=*/{},
+                                   /*tcp_connect_ports=*/{},
+                                   /*network=*/false, /*gpu=*/false, run_id))
+          _exit (kSetupFailed);
 
         // exec: interpreter <script>
         execlp (worker_binary.c_str (), worker_binary.c_str (),
                 code_path.c_str (), nullptr);
-        _exit (127);
+        _exit (kSetupFailed);
       }
+
+      // Also set here: whichever process runs first wins the race.
+      setpgid (pid, pid);
 
       // Parent: poll with timeout
       const auto deadline = std::chrono::steady_clock::now ()
@@ -197,10 +239,12 @@ namespace agentos::forge
 
         if (ret == pid)
         {
+          kill (-pid, SIGKILL); // leftovers; ESRCH when there are none
           if (WIFEXITED (status))
           {
             output_content = read_file (output_path);
-            return WEXITSTATUS (status);
+            const int code = WEXITSTATUS (status);
+            return code == kSetupFailed ? -5 : code;
           }
           // killed by signal
           return -4;
@@ -208,14 +252,13 @@ namespace agentos::forge
 
         if (ret == -1)
         {
-          kill (pid, SIGKILL);
-          waitpid (pid, nullptr, 0);
+          kill (-pid, SIGKILL);
           return -2;
         }
 
         if (std::chrono::steady_clock::now () >= deadline)
         {
-          kill (pid, SIGKILL);
+          kill (-pid, SIGKILL);
           waitpid (pid, nullptr, 0);
           return -3;
         }
@@ -323,16 +366,37 @@ namespace agentos::forge
 
     // ── 3. Scratch directory
     // ──────────────────────────────────────────────────
+    // Recreated for every review. The generated code can write here and
+    // nowhere else, so the attempt files and forge.log one level up stay out
+    // of its reach and no result.json survives from an earlier attempt.
     const std::filesystem::path scratch_dir
-      = agentos_home () / "forge" / forge_job_id;
+      = agentos_home () / "forge" / forge_job_id / "trial";
     {
       std::error_code ec;
-      std::filesystem::create_directories (scratch_dir, ec);
+      std::filesystem::remove_all (scratch_dir, ec);
+      if (!ec)
+        std::filesystem::create_directories (scratch_dir, ec);
       if (ec)
         return make_error ("failed to create scratch directory: "
                            + ec.message ());
     }
     const std::string scratch = scratch_dir.string ();
+
+    // apply_worker_sandbox() creates per-run directories that only the
+    // Dispatcher's runs need; drop them when the review ends.
+    const std::string run_id = "forge-" + forge_job_id;
+    struct RunDirCleanup
+    {
+      std::string run_id;
+      ~RunDirCleanup ()
+      {
+        std::error_code ec;
+        const auto home = agentos_home ();
+        std::filesystem::remove_all (home / "layers" / "runs" / run_id, ec);
+        std::filesystem::remove_all (home / "logs" / "runs" / run_id, ec);
+        std::filesystem::remove (home / "workers" / kReviewWorkerId, ec);
+      }
+    } run_dir_cleanup{run_id};
 
     // ── 4. Write worker_impl.py and worker.py to scratch directory
     // ADR-031: two-file structure; sandbox runs worker.py which imports impl.
@@ -395,13 +459,9 @@ namespace agentos::forge
     // ──────────────────────────────────────────────────
     std::string sandbox_output;
 
-    if (!namespace_isolation_available ())
-      spdlog::warn ("[code_reviewer] namespace isolation unavailable; "
-                    "sandbox running without CLONE_NEWNS/CLONE_NEWNET");
-
     const int exit_code
       = run_sandbox (worker_binary, code_path, mock_input_path, scratch,
-                     /*timeout_s=*/30, sandbox_output);
+                     run_id, /*timeout_s=*/30, sandbox_output);
 
     if (exit_code == -1)
       return make_reject_verdict (task_id, "sandbox fork failed");
@@ -411,6 +471,13 @@ namespace agentos::forge
       return make_reject_verdict (task_id, "sandbox timeout");
     if (exit_code == -4)
       return make_reject_verdict (task_id, "sandbox child killed by signal");
+    if (exit_code == -5)
+    {
+      spdlog::error ("[code_reviewer] cannot set up the Worker sandbox for "
+                     "job {}; generated code was not run: {}",
+                     forge_job_id, sandbox_output);
+      return make_reject_verdict (task_id, "sandbox setup failed");
+    }
     if (exit_code != 0)
       return make_reject_verdict (task_id, "worker exited with code "
                                              + std::to_string (exit_code));
@@ -634,7 +701,7 @@ namespace agentos::forge
           const int test_exit = run_sandbox (
             worker_binary, test_path,
             mock_input_path,  // stdin not used by tests but sandbox needs it
-            scratch, /*timeout_s=*/30, test_output);
+            scratch, run_id, /*timeout_s=*/30, test_output);
 
           const bool tests_passed
             = (test_exit == 0

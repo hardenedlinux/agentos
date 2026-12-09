@@ -289,8 +289,9 @@ export AGENTOS_ADVISER_BASE_URL=https://api.deepseek.com
 export AGENTOS_ADVISER_MODEL=deepseek-flash
 ```
 
-**Use it on a development machine for now.** Trial runs during review do not yet
-go through the full Worker sandbox described above.
+Review runs use the same Landlock, seccomp and capability sandbox as any other
+Worker, and generated code starts with an almost empty environment. cgroup limits
+do not cover review runs yet, so keep Forge on a development machine for now.
 
 ---
 
@@ -362,4 +363,4 @@ with it, we'd like to see it.
 
 ## License
 
-GPL-3.0-or-later. Copyright (C) 2026 HardenedLinux community.
+[GPL-3.0-or-later](LICENSE). Copyright (C) 2026 HardenedLinux community.

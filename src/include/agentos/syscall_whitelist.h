@@ -129,6 +129,9 @@ int syscalls[] = {
   SCMP_SYS (sendto),
   SCMP_SYS (recvfrom),
   SCMP_SYS (sendmsg),
+  // glibc's resolver sends parallel A/AAAA DNS queries with sendmmsg;
+  // without it any Worker doing getaddrinfo dies with SIGSYS.
+  SCMP_SYS (sendmmsg),
   SCMP_SYS (recvmsg),
   SCMP_SYS (shutdown),
   SCMP_SYS (getpeername),

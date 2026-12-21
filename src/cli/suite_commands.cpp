@@ -70,7 +70,16 @@ namespace
     return std::string ("cli:") + (pw && pw->pw_name ? pw->pw_name : "unknown");
   }
 
-  // "network,gpu" or several arguments -> validated, de-duplicated list.
+  // "credentials" is approved here too, but it is not a suite_grants row:
+  // it writes the ADR-028 credential grant (credential_grants) of every
+  // Worker of the Suite that declares requires.credentials, the same row
+  // the admin-only cred.grant JSON-RPC writes. It is still an explicit
+  // operator action on this host, and cred.grant is unchanged.
+  constexpr const char *kCredentialsGrant = "credentials";
+  constexpr const char *kGrantChoices = "network, gpu and/or credentials";
+
+  // "network,gpu,credentials" or several arguments -> validated,
+  // de-duplicated list.
   std::vector<std::string> parse_grants (const std::vector<std::string> &in)
   {
     std::vector<std::string> out;
@@ -82,16 +91,83 @@ namespace
       {
         if (g.empty ())
           continue;
-        if (!agentos::Database::suite_grant_valid (g))
-          agentos::cli::die (1, "unknown grant '" + g
-                                  + "'; use network and/or gpu");
+        if (g != kCredentialsGrant && !agentos::Database::suite_grant_valid (g))
+          agentos::cli::die (1, "unknown grant '" + g + "'; use "
+                                  + kGrantChoices);
         if (std::find (out.begin (), out.end (), g) == out.end ())
           out.push_back (g);
       }
     }
     if (out.empty ())
-      agentos::cli::die (1, "no grant given; use network and/or gpu");
+      agentos::cli::die (1, std::string ("no grant given; use ")
+                              + kGrantChoices);
     return out;
+  }
+
+  // The credential provider one Worker's manifest declares
+  // (requires.credentials, at most one), or "".
+  std::string requested_credential (const std::string &manifest)
+  {
+    rapidjson::Document d;
+    if (d.Parse (manifest.c_str ()).HasParseError () || !d.IsObject ()
+        || !d.HasMember ("requires") || !d["requires"].IsObject ())
+      return {};
+    const auto &r = d["requires"];
+    if (!r.HasMember ("credentials") || !r["credentials"].IsArray ()
+        || r["credentials"].Empty () || !r["credentials"][0].IsString ())
+      return {};
+    return r["credentials"][0].GetString ();
+  }
+
+  // (worker id, provider) for each Worker of the Suite that declares a
+  // credential provider.
+  std::vector<std::pair<std::string, std::string>>
+  suite_credential_workers (agentos::Database &db, const std::string &suite_id)
+  {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (const auto &c : db.load_suite_components (suite_id))
+    {
+      if (c.component_type != "worker")
+        continue;
+      const auto provider = requested_credential (
+        db.load_agent_manifest (c.component_id).value_or ("{}"));
+      if (!provider.empty ())
+        out.emplace_back (c.component_id, provider);
+    }
+    return out;
+  }
+
+  // Grant every credential the Suite's Workers declare (idempotent: an
+  // existing grant is kept). Returns false on the first failure.
+  bool approve_suite_credentials (agentos::Database &db,
+                                  const std::string &suite_id,
+                                  const std::string &by)
+  {
+    for (const auto &[worker, provider] : suite_credential_workers (db, suite_id))
+      if (!db.insert_credential_grant (worker, provider, by))
+        return false;
+    return true;
+  }
+
+  // Withdraw them. Returns how many grants were removed.
+  int unapprove_suite_credentials (agentos::Database &db,
+                                   const std::string &suite_id)
+  {
+    int n = 0;
+    for (const auto &[worker, provider] : suite_credential_workers (db, suite_id))
+      if (auto g = db.load_credential_grant (worker, provider);
+          g && db.revoke_credential_grant (g->id))
+        ++n;
+    return n;
+  }
+
+  // Record one approved grant, whichever kind it is.
+  bool record_grant (agentos::Database &db, const std::string &suite_id,
+                     const std::string &g)
+  {
+    if (g == kCredentialsGrant)
+      return approve_suite_credentials (db, suite_id, approver ());
+    return db.set_suite_grant (suite_id, g, approver ());
   }
 
   // What one Worker's manifest asks for: {"network", "gpu"} subset.
@@ -142,9 +218,21 @@ namespace
         continue;
       const auto manifest = db.load_agent_manifest (c.component_id);
       const auto req = requested_grants (manifest.value_or ("{}"));
-      if (req.empty ())
+      const auto cred = requested_credential (manifest.value_or ("{}"));
+      if (req.empty () && cred.empty ())
         continue;
       std::cout << "  " << c.component_id << ":";
+      if (!cred.empty ())
+      {
+        std::cout << " credentials(" << cred << ")=";
+        if (db.load_credential_grant (c.component_id, cred))
+          std::cout << green ("approved");
+        else
+        {
+          std::cout << yellow ("NOT APPROVED");
+          ++pending;
+        }
+      }
       for (const auto &g : req)
       {
         const auto &list = g == "network" ? cfg.trusted_workers.network_exempt
@@ -284,8 +372,9 @@ void register_suite_commands (CLI::App &app)
     auto approve = std::make_shared<std::vector<std::string>> ();
     install->add_option ("--approve", *approve)
       ->delimiter (',')
-      ->description ("Approve the Suite's Workers' network and/or gpu "
-                     "grants (deployment action; e.g. --approve network,gpu)");
+      ->description ("Approve the Suite's Workers' network, gpu and/or "
+                     "credentials grants (deployment action; e.g. "
+                     "--approve network,credentials)");
     install->callback (
       [timeout_ms, socket_path, json_flag, path, approve]
       {
@@ -309,8 +398,7 @@ void register_suite_commands (CLI::App &app)
           {
             auto db = open_db ();
             for (const auto &g : grants)
-              if (!db->set_suite_grant (result["suite_id"].GetString (), g,
-                                        approver ()))
+              if (!record_grant (*db, result["suite_id"].GetString (), g))
                 agentos::cli::die (5, "installed, but cannot record approval '"
                                         + g + "'");
             print_json (result);
@@ -322,12 +410,12 @@ void register_suite_commands (CLI::App &app)
                     << " components)\n";
           auto db = open_db ();
           for (const auto &g : grants)
-            if (!db->set_suite_grant (sid, g, approver ()))
+            if (!record_grant (*db, sid, g))
               agentos::cli::die (5, "installed, but cannot record approval '"
                                       + g + "'");
           if (print_suite_grants (*db, sid) > 0)
             std::cout << "  approve with: agentos suite approve " << sid
-                      << " network,gpu\n";
+                      << " network,gpu,credentials (only those listed as NOT APPROVED)\n";
         }
         catch (const agentos::cli::CliError &e)
         {
@@ -376,11 +464,11 @@ void register_suite_commands (CLI::App &app)
   // ---- suite approve | unapprove | grants (CLI only, no RPC) ----
   {
     auto *ap = suite->add_subcommand (
-      "approve", "Approve a Suite's network/gpu grants (deployment, CLI only)");
+      "approve", "Approve a Suite's network/gpu/credentials grants (deployment, CLI only)");
     auto ap_suite = std::make_shared<std::string> ();
     auto ap_grants = std::make_shared<std::vector<std::string>> ();
     ap->add_option ("suite_id", *ap_suite)->required ();
-    ap->add_option ("grants", *ap_grants, "network and/or gpu")->required ();
+    ap->add_option ("grants", *ap_grants, "network, gpu and/or credentials")->required ();
     ap->callback (
       [ap_suite, ap_grants]
       {
@@ -389,7 +477,7 @@ void register_suite_commands (CLI::App &app)
         if (!db->load_installed_suite (*ap_suite))
           agentos::cli::die (1, "suite '" + *ap_suite + "' is not installed");
         for (const auto &g : grants)
-          if (!db->set_suite_grant (*ap_suite, g, approver ()))
+          if (!record_grant (*db, *ap_suite, g))
             agentos::cli::die (5, "cannot record approval '" + g + "'");
         print_suite_grants (*db, *ap_suite);
         std::cout << "takes effect from the next Worker run; no restart needed\n";
@@ -397,25 +485,30 @@ void register_suite_commands (CLI::App &app)
     agentos::cli::add_completion (ap);
 
     auto *un = suite->add_subcommand (
-      "unapprove", "Withdraw a Suite's network/gpu approval (CLI only)");
+      "unapprove", "Withdraw a Suite's network/gpu/credentials approval (CLI only)");
     auto un_suite = std::make_shared<std::string> ();
     auto un_grants = std::make_shared<std::vector<std::string>> ();
     un->add_option ("suite_id", *un_suite)->required ();
-    un->add_option ("grants", *un_grants, "network and/or gpu")->required ();
+    un->add_option ("grants", *un_grants, "network, gpu and/or credentials")->required ();
     un->callback (
       [un_suite, un_grants]
       {
         const auto grants = parse_grants (*un_grants);
         auto db = open_db ();
         for (const auto &g : grants)
-          if (!db->revoke_suite_grant (*un_suite, g))
+          if (g == kCredentialsGrant)
+          {
+            if (unapprove_suite_credentials (*db, *un_suite) == 0)
+              std::cout << *un_suite << ": " << g << " was not approved\n";
+          }
+          else if (!db->revoke_suite_grant (*un_suite, g))
             std::cout << *un_suite << ": " << g << " was not approved\n";
         print_suite_grants (*db, *un_suite);
       });
     agentos::cli::add_completion (un);
 
     auto *gr = suite->add_subcommand (
-      "grants", "Show approved and pending network/gpu grants per Suite");
+      "grants", "Show approved and pending network/gpu/credentials grants per Suite");
     auto gr_suite = std::make_shared<std::string> ();
     gr->add_option ("suite_id", *gr_suite);
     gr->callback (

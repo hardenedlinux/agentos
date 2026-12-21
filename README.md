@@ -295,7 +295,18 @@ access works the same way.
 
 **Credentials stay out of prompts.** Third-party tokens are encrypted in a vault
 and handed to a Worker on a private file descriptor, never through the model,
-the command line or an environment variable.
+the command line or an environment variable. A Worker gets them only if its
+manifest asks (`requires.credentials`) and an operator has granted it, which
+can be done when the Suite is installed:
+
+```bash
+./build/agentos suite install --path ./my-suite --approve network,credentials
+./build/agentos suite approve my-suite credentials     # later, or again
+./build/agentos suite grants my-suite                   # what is still pending
+```
+
+That writes the same grant as the admin-only `cred.grant` JSON-RPC method;
+`suite unapprove my-suite credentials` withdraws it.
 
 **Identity is not up for discussion.** The user a Worker acts for comes from the
 job record. If a model invents a `user_id` in its plan, the core drops it.

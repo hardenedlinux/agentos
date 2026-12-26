@@ -1,0 +1,103 @@
+# Publishes a release when a version tag (v1.2.3) is pushed: builds the
+# binary, runs the unit tests and attaches agentos-linux-x86_64 and
+# SHA256SUMS. If anything fails, no release is published.
+#
+# "Run workflow" in the Actions tab does the same without publishing.
+#
+# Running it again for the same tag is safe: a published release that has
+# both files is left alone, an unfinished one is completed.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    # Decides the oldest glibc the binary runs on (2.39).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check that the tag is the version in version.h
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^#define AGENTOS_VERSION "\(.*\)"$/\1/p' src/include/agentos/version.h)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, version.h says $version"
+            exit 1
+          fi
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q cmake ninja-build build-essential gcc-14 g++-14 \
+            perl autoconf automake libtool pkg-config gperf python3
+
+      - name: Build
+        run: ./scripts/build.sh --tests
+        env:
+          CC: gcc-14
+          CXX: g++-14
+
+      - name: Test
+        run: ./scripts/test.sh
+
+      - name: Package
+        run: |
+          ./scripts/verify_static.sh build/agentos
+          echo "version: $(build/agentos --version)"
+          mkdir dist
+          cp build/agentos dist/agentos-linux-x86_64
+          cd dist && sha256sum agentos-linux-x86_64 | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The only job that can write, and it runs nothing from the repository.
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: dist
+
+      - name: Publish
+        run: |
+          sha256sum --check SHA256SUMS
+          # A draft until both files are there: nobody can download half of it.
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --generate-notes \
+              --title "AgentOS $TAG"
+          fi
+          state=$(gh release view "$TAG" --json isDraft,assets \
+            --jq '"\(.isDraft) \([.assets[].name] | sort | join(" "))"')
+          if [ "$state" = "false SHA256SUMS agentos-linux-x86_64" ]; then
+            echo "$TAG is already published with both files; left alone"
+            exit 0
+          fi
+          gh release upload "$TAG" --clobber agentos-linux-x86_64 SHA256SUMS
+          gh release edit "$TAG" --draft=false

@@ -369,7 +369,7 @@ For day-to-day use, start with `agentos --help`. The main command groups are
 
 ## Status
 
-AgentOS is **0.0.1**: early, moving quickly, and already running real multi-step
+AgentOS is early, moving quickly, and already running real multi-step
 pipelines. Expect breaking changes.
 
 | | |
@@ -403,6 +403,14 @@ pipelines. Expect breaking changes.
 `libstdc++`, OpenSSL, ZeroMQ, SQLite, libseccomp and the rest are linked
 statically. Only glibc stays dynamic, so build on the oldest distribution you
 plan to deploy to.
+
+To publish a release, set the version in `src/include/agentos/version.h`, push,
+then push the matching tag. GitHub Actions builds the binary on Ubuntu 24.04,
+runs the tests and publishes it with its `SHA256SUMS`:
+
+```bash
+git tag v0.0.2 && git push origin v0.0.2
+```
 
 Bug reports and strange ideas are both welcome in
 [Issues](https://github.com/hardenedlinux/agentos/issues). If you build an agent

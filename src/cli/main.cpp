@@ -47,6 +47,7 @@
 #include "agentos/forge_params.h"
 #include "agentos/job_params.h"
 #include "agentos/review_params.h"
+#include "agentos/version.h"
 #include "agentos/worker_params.h"
 
 // Forward declarations of subcommand registration functions.
@@ -73,7 +74,7 @@ namespace
  / ___ / /_/ /  __/ / / / /_/ /_/ /___/ /
 /_/  |_\__, /\___/_/ /_/\__/\____//____/
        /____/   v)"
-              << "0.0.1" << "\n"
+              << AGENTOS_VERSION << "\n"
               << "  Core:    Single-binary Agent Runtime  |  C++23\n";
   }
 
@@ -110,21 +111,26 @@ int main (int argc, char **argv)
   // Print banner only for bare `agentos` invocation (no subcommand args).
   // Subcommands (job, key, worker, ...) suppress the banner so only
   // the actual command output reaches the terminal.
+  // `agentos --version` prints the version and nothing else.
   bool has_subcommand = false;
+  bool version_only = false;
   for (int i = 1; i < argc; ++i)
   {
     std::string_view arg (argv[i]);
+    if (arg == "--version")
+      version_only = true;
     if (!arg.empty () && arg[0] != '-')
     {
       has_subcommand = true;
       break;
     }
   }
-  if (!completing && !has_subcommand)
+  if (!completing && !has_subcommand && !version_only)
     print_banner ();
 
   CLI::App app{"AgentOS — AI agent orchestration daemon"};
   app.require_subcommand (1);
+  app.set_version_flag ("--version", AGENTOS_VERSION);
 
   bool no_color_flag = false;
   app.add_option ("--timeout", "Socket timeout in milliseconds")
@@ -139,7 +145,7 @@ int main (int argc, char **argv)
     [&]
     {
       spdlog::set_level (spdlog::level::info);
-      spdlog::info ("AgentOS {} starting", "0.1.0");
+      spdlog::info ("AgentOS {} starting", AGENTOS_VERSION);
 
       agentos::initialise_home (agentos::agentos_home ());
 
